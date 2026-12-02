@@ -44,16 +44,96 @@ function updateListPreviewListeners(chats,list){
   },()=>{})})}
 function stopListPreviewListeners(){
  Object.values(listPreviewStops).forEach(stop=>stop());listPreviewStops={}}
+
+const KEYBOARD_EN_TO_RU={
+ q:'й',w:'ц',e:'у',r:'к',t:'е',y:'н',u:'г',i:'ш',o:'щ',p:'з',
+ '[':'х',']':'ъ',a:'ф',s:'ы',d:'в',f:'а',g:'п',h:'р',j:'о',k:'л',
+ l:'д',';':'ж',"'":'э',z:'я',x:'ч',c:'с',v:'м',b:'и',n:'т',m:'ь',
+ ',':'б','.':'ю'
+};
+const KEYBOARD_RU_TO_EN=Object.fromEntries(
+ Object.entries(KEYBOARD_EN_TO_RU).map(([en,ru])=>[ru,en])
+);
+const TRANSLIT_RU_TO_EN={
+ а:'a',б:'b',в:'v',г:'g',д:'d',е:'e',ё:'e',ж:'zh',з:'z',и:'i',
+ й:'y',к:'k',л:'l',м:'m',н:'n',о:'o',п:'p',р:'r',с:'s',т:'t',
+ у:'u',ф:'f',х:'kh',ц:'ts',ч:'ch',ш:'sh',щ:'shch',ъ:'',ы:'y',
+ ь:'',э:'e',ю:'yu',я:'ya'
+};
+function mapLayout(str,map){return[...str].map(ch=>map[ch]||ch).join('')}
+function translitRuToEn(str){return[...str].map(ch=>TRANSLIT_RU_TO_EN[ch]??ch).join('')}
+function buildSearchVariants(raw){
+ const base=(raw||'').toLowerCase().trim();
+ if(!base)return[];
+ const enAsRu=mapLayout(base,KEYBOARD_EN_TO_RU);
+ return[...new Set([
+  base,
+  enAsRu,
+  mapLayout(base,KEYBOARD_RU_TO_EN),
+  translitRuToEn(base),
+  translitRuToEn(enAsRu)
+ ])].filter(Boolean);
+}
+function isFuzzyMatch(target,query){
+ if(!target||!query)return false;
+ if(target.includes(query))return true;
+ if(query.length<3||Math.abs(target.length-query.length)>1)return false;
+ const a=target,b=query;
+ const dp=Array.from({length:a.length+1},(_,i)=>[i]);
+ for(let j=1;j<=b.length;j++)dp[0][j]=j;
+ for(let i=1;i<=a.length;i++){
+  for(let j=1;j<=b.length;j++){
+   const cost=a[i-1]===b[j-1]?0:1;
+   dp[i][j]=Math.min(dp[i-1][j]+1,dp[i][j-1]+1,dp[i-1][j-1]+cost);
+  }
+ }
+ return dp[a.length][b.length]<=1;
+}
+function searchScore(fields,variants){
+ const cleanFields=fields.map(f=>(f||'').toLowerCase()).filter(Boolean);
+ if(!cleanFields.length)return 0;
+ let best=0;
+ for(const v of variants){
+  for(const f of cleanFields){
+   if(f===v)best=Math.max(best,100);
+   else if(f.startsWith(v))best=Math.max(best,80);
+   else if(f.includes(v))best=Math.max(best,60);
+   else if(isFuzzyMatch(f,v))best=Math.max(best,40);
+  }
+ }
+ return best;
+}
 async function doSearch(q,list,res){
  if(!q){res.hidden=true;list.hidden=false;return}
  list.hidden=true;res.hidden=false;
  const at=q[0]==='@',s=q.replace(/^@/,'');
+ const variants=buildSearchVariants(s);
  try{if(!NI||Date.now()-NIt>30000){NI=(await get(ref(db,'nameIndex'))).val()||{};NIt=Date.now()}}catch(e){NI=NI||{}}
  try{if(!PC||Date.now()-PCt>30000){PC=(await get(ref(db,'publicChats'))).val()||{};PCt=Date.now()}}catch(e){PC=PC||{}}
- const ids=Object.entries(NI).filter(([id,v])=>id!==me.uid&&(at?(v.u||'').includes(s):((v.n||'').includes(s)||(v.u||'').includes(s)))).slice(0,20).map(([id])=>id);
- if(s.length>=3)try{const id=(await get(ref(db,'usernames/'+s))).val();if(id&&id!==me.uid&&!ids.includes(id))ids.unshift(id)}catch(e){}
- const people=await Promise.all(ids.map(id=>getUser(id)));
- const pubs=at?[]:Object.entries(PC).filter(([,p])=>(p.nameLower||'').includes(s)).slice(0,20);
+ const rankedPeople=Object.entries(NI)
+  .filter(([id])=>id!==me.uid)
+  .map(([id,v])=>{
+   const fields=at?[v.u]:[v.n,v.u,translitRuToEn(v.n||''),mapLayout(v.n||'','ru'==='ru'?KEYBOARD_RU_TO_EN:KEYBOARD_EN_TO_RU)];
+   return{id,score:searchScore(fields,variants)};
+  })
+  .filter(x=>x.score>0)
+  .sort((a,b)=>b.score-a.score)
+  .slice(0,20);
+ const ids=rankedPeople.map(x=>x.id);
+ for(const vr of variants){
+  if(vr.length>=3)try{const id=(await get(ref(db,'usernames/'+vr))).val();if(id&&id!==me.uid&&!ids.includes(id))ids.unshift(id)}catch(e){}
+ }
+ const people=await Promise.all(ids.slice(0,20).map(id=>getUser(id)));
+ const pubs=at?[]:Object.entries(PC)
+  .map(([cid,p])=>{
+   const nm=(p.nameLower||p.name||'').toLowerCase();
+   const score=searchScore([nm,translitRuToEn(nm),mapLayout(nm,KEYBOARD_RU_TO_EN)],variants);
+   return{cid,p,score};
+  })
+  .filter(x=>x.score>0)
+  .sort((a,b)=>b.score-a.score)
+  .slice(0,20)
+  .map(x=>[x.cid,x.p]);
  const sec=(t,a)=>a.length?`<div class="sec">${t}</div>${a.join('')}`:'';
  res.innerHTML=sec('Люди',people.map(u=>`<div class="row" data-u="${u.uid}">${av(u,46)}<div class="t"><b>${nameHtml(u)}</b><div class="rl">${esc(u.username||'')}</div></div></div>`))
   +sec('Группы',pubs.filter(([,p])=>p.type==='group').map(pubRow))+sec('Каналы',pubs.filter(([,p])=>p.type==='channel').map(pubRow))||'<p class="plate">Ничего не найдено</p>'}
@@ -109,6 +189,46 @@ function chatSettings(cid,C){
     const im=new Image();im.referrerPolicy='no-referrer';im.onload=()=>{url=a;cr.innerHTML='';cr.appendChild(im);draw()};im.onerror=()=>toast('Не удалось загрузить картинку');im.src=a};
    $('#cl').onclick=load;if(url)load();
    $('#cz').oninput=e=>{c.scale=+e.target.value;draw()};
+   let d=null;
+   cr.onpointerdown=e=>{d={px:e.clientX,py:e.clientY,x:c.x,y:c.y};cr.setPointerCapture(e.pointerId)};
+   cr.onpointermove=e=>{if(!d)return;c.x=d.x+(e.clientX-d.px)/S*100;c.y=d.y+(e.clientY-d.py)/S*100;draw()};
+   cr.onpointerup=cr.onpointercancel=()=>d=null;
+   $('#cs').onclick=async()=>{
+    const n=$('#cn').value.trim();if(!n)return toast('Введите название');
+    const up={[`chats/${cid}/meta/name`]:n};
+    if(url&&cr.firstChild){up[`chats/${cid}/meta/avatarUrl`]=url;up[`chats/${cid}/meta/avatarCrop`]={x:+c.x.toFixed(2),y:+c.y.toFixed(2),scale:+c.scale.toFixed(2)}}
+    if(m.public){up[`publicChats/${cid}/name`]=n;up[`publicChats/${cid}/nameLower`]=n.toLowerCase()}
+    try{await update(ref(db),up);toast('Сохранено');closeM()}catch(e){toast('Не удалось сохранить')}}}
+  if(canDel)$('#cd').onclick=async()=>{
+   if(!confirm('Удалить безвозвратно вместе с сообщениями?'))return;
+   /* Удаляем по шагам: так видно, на каком именно шаге правила базы отказали */
+   let step='';
+   try{
+    step='сообщения';await update(ref(db),{[`messages/${cid}`]:null});
+    step='поиск';if((await get(ref(db,'publicChats/'+cid))).exists())await update(ref(db),{[`publicChats/${cid}`]:null});
+    step='чат';await update(ref(db),{[`chats/${cid}`]:null});
+    await update(ref(db),{[`userChats/${me.uid}/${cid}`]:null}).catch(()=>{});
+    toast('Удалено');listView()
+   }catch(e){toast('Не удалось удалить, шаг: '+step)}}})}
+
+/* ================= УЧАСТНИКИ ================= */
+var RN={member:'участник',mod:'модератор',admin:'администратор'};
+async function groupInfo(cid,C){
+ const mem=(await get(ref(db,`chats/${cid}/members`))).val()||{},adm=C.role==='admin',ch=C.meta?.type==='channel';
+ const rows=await Promise.all(Object.entries(mem).slice(0,100).map(async([id,r])=>{const u=await getUser(id);
+  return `<div class="row" data-u="${id}">${av(u,36)}<div class="t"><b>${nameHtml(u)}</b><div class="rl">${RN[r]||''}</div></div>${adm&&id!==me.uid?`<button data-r="${id}" data-v="${r}">Роль</button>`:''}</div>`}));
+ modal(`<h3>${esc(C.meta?.name||'Чат')}</h3>${adm?`${ch?'':`<button id="sl">${C.meta?.silent?'Выключить':'Включить'} режим тишины</button>`}<div style="display:flex;gap:8px"><input id="ad" placeholder="Пригласить @username"><button class="p" id="adb">Пригласить</button></div>`:''}${rows.join('')}`,el=>{
+  el.onclick=async e=>{
+   const rb=e.target.closest('[data-r]');
+   if(rb){const nx={member:'mod',mod:'admin',admin:'member'}[rb.dataset.v];
+    try{await update(ref(db,`chats/${cid}/members`),{[rb.dataset.r]:nx});groupInfo(cid,C)}catch(x){toast('Нет прав')}return}
+   const ur=e.target.closest('[data-u]');if(ur&&!e.target.closest('button'))card(ur.dataset.u)};
+  if(adm){
+   if($('#sl'))$('#sl').onclick=async()=>{try{await update(ref(db,`chats/${cid}/meta`),{silent:!C.meta.silent});closeM()}catch(x){toast('Нет прав')}};
+   $('#adb').onclick=async()=>{const ids=await idsByNames($('#ad').value);if(!ids.length)return;
+    const up={};inviteUps(up,cid,C.meta,ids);
+    try{await update(ref(db),up);toast('Приглашение отправлено')}catch(x){toast('Нельзя так часто приглашать')}}}})}
+Pangea.chats={rowsFrom,listView,doSearch,openPublic,createView,openJoin,joinHash,chatSettings,groupInfo};oninput=e=>{c.scale=+e.target.value;draw()};
    let d=null;
    cr.onpointerdown=e=>{d={px:e.clientX,py:e.clientY,x:c.x,y:c.y};cr.setPointerCapture(e.pointerId)};
    cr.onpointermove=e=>{if(!d)return;c.x=d.x+(e.clientX-d.px)/S*100;c.y=d.y+(e.clientY-d.py)/S*100;draw()};
