@@ -60,10 +60,11 @@ const TRANSLIT_RU_TO_EN={
  у:'u',ф:'f',х:'kh',ц:'ts',ч:'ch',ш:'sh',щ:'shch',ъ:'',ы:'y',
  ь:'',э:'e',ю:'yu',я:'ya'
 };
+function normSpaces(str){return(str||'').toLowerCase().replace(/\s+/g,' ').trim()}
 function mapLayout(str,map){return[...str].map(ch=>map[ch]||ch).join('')}
 function translitRuToEn(str){return[...str].map(ch=>TRANSLIT_RU_TO_EN[ch]??ch).join('')}
 function buildSearchVariants(raw){
- const base=(raw||'').toLowerCase().trim();
+ const base=normSpaces(raw);
  if(!base)return[];
  const enAsRu=mapLayout(base,KEYBOARD_EN_TO_RU);
  return[...new Set([
@@ -89,17 +90,39 @@ function isFuzzyMatch(target,query){
  }
  return dp[a.length][b.length]<=1;
 }
-function searchScore(fields,variants){
- const cleanFields=fields.map(f=>(f||'').toLowerCase()).filter(Boolean);
- if(!cleanFields.length)return 0;
+function scoreSingleField(field,variants){
+ const f=normSpaces(field);
+ if(!f)return 0;
+ const fVars=[...new Set([f,translitRuToEn(f),mapLayout(f,KEYBOARD_RU_TO_EN),mapLayout(f,KEYBOARD_EN_TO_RU)])].filter(Boolean);
+ const fWords=fVars.flatMap(x=>x.split(' '));
  let best=0;
  for(const v of variants){
-  for(const f of cleanFields){
-   if(f===v)best=Math.max(best,100);
-   else if(f.startsWith(v))best=Math.max(best,80);
-   else if(f.includes(v))best=Math.max(best,60);
-   else if(isFuzzyMatch(f,v))best=Math.max(best,40);
+  const vWords=v.split(' ').filter(Boolean);
+  for(const fv of fVars){
+   if(fv===v)best=Math.max(best,100);
+   else if(fv.startsWith(v))best=Math.max(best,85);
+   else if(fv.includes(v))best=Math.max(best,70);
+   else if(isFuzzyMatch(fv,v))best=Math.max(best,50);
   }
+  if(vWords.length>1){
+   const matchedWords=vWords.filter(w=>fWords.some(fw=>fw===w||fw.startsWith(w)||fw.includes(w)||isFuzzyMatch(fw,w)));
+   if(matchedWords.length===vWords.length)best=Math.max(best,75);
+   else if(matchedWords.length>0)best=Math.max(best,45);
+  }else{
+   for(const fw of fWords){
+    if(fw===v)best=Math.max(best,80);
+    else if(fw.startsWith(v))best=Math.max(best,65);
+    else if(fw.includes(v))best=Math.max(best,55);
+    else if(isFuzzyMatch(fw,v))best=Math.max(best,42);
+   }
+  }
+ }
+ return best;
+}
+function searchScore(fields,variants){
+ let best=0;
+ for(const field of fields){
+  best=Math.max(best,scoreSingleField(field,variants));
  }
  return best;
 }
@@ -113,21 +136,29 @@ async function doSearch(q,list,res){
  const rankedPeople=Object.entries(NI)
   .filter(([id])=>id!==me.uid)
   .map(([id,v])=>{
-   const fields=at?[v.u]:[v.n,v.u,translitRuToEn(v.n||''),mapLayout(v.n||'','ru'==='ru'?KEYBOARD_RU_TO_EN:KEYBOARD_EN_TO_RU)];
+   const fields=at
+    ?[v?.u,v?.username]
+    :[v?.n,v?.displayName,v?.name,v?.u,v?.username];
    return{id,score:searchScore(fields,variants)};
   })
   .filter(x=>x.score>0)
   .sort((a,b)=>b.score-a.score)
-  .slice(0,20);
+  .slice(0,25);
  const ids=rankedPeople.map(x=>x.id);
  for(const vr of variants){
   if(vr.length>=3)try{const id=(await get(ref(db,'usernames/'+vr))).val();if(id&&id!==me.uid&&!ids.includes(id))ids.unshift(id)}catch(e){}
  }
- const people=await Promise.all(ids.slice(0,20).map(id=>getUser(id)));
+ let people=await Promise.all(ids.slice(0,25).map(id=>getUser(id)));
+ people=people.filter(Boolean);
+ if(!at){
+  people=people.filter(u=>{
+   const s1=searchScore([u.displayName,u.name,u.username],variants);
+   return s1>0;
+  });
+ }
  const pubs=at?[]:Object.entries(PC)
   .map(([cid,p])=>{
-   const nm=(p.nameLower||p.name||'').toLowerCase();
-   const score=searchScore([nm,translitRuToEn(nm),mapLayout(nm,KEYBOARD_RU_TO_EN)],variants);
+   const score=searchScore([p?.nameLower,p?.name],variants);
    return{cid,p,score};
   })
   .filter(x=>x.score>0)
@@ -189,46 +220,6 @@ function chatSettings(cid,C){
     const im=new Image();im.referrerPolicy='no-referrer';im.onload=()=>{url=a;cr.innerHTML='';cr.appendChild(im);draw()};im.onerror=()=>toast('Не удалось загрузить картинку');im.src=a};
    $('#cl').onclick=load;if(url)load();
    $('#cz').oninput=e=>{c.scale=+e.target.value;draw()};
-   let d=null;
-   cr.onpointerdown=e=>{d={px:e.clientX,py:e.clientY,x:c.x,y:c.y};cr.setPointerCapture(e.pointerId)};
-   cr.onpointermove=e=>{if(!d)return;c.x=d.x+(e.clientX-d.px)/S*100;c.y=d.y+(e.clientY-d.py)/S*100;draw()};
-   cr.onpointerup=cr.onpointercancel=()=>d=null;
-   $('#cs').onclick=async()=>{
-    const n=$('#cn').value.trim();if(!n)return toast('Введите название');
-    const up={[`chats/${cid}/meta/name`]:n};
-    if(url&&cr.firstChild){up[`chats/${cid}/meta/avatarUrl`]=url;up[`chats/${cid}/meta/avatarCrop`]={x:+c.x.toFixed(2),y:+c.y.toFixed(2),scale:+c.scale.toFixed(2)}}
-    if(m.public){up[`publicChats/${cid}/name`]=n;up[`publicChats/${cid}/nameLower`]=n.toLowerCase()}
-    try{await update(ref(db),up);toast('Сохранено');closeM()}catch(e){toast('Не удалось сохранить')}}}
-  if(canDel)$('#cd').onclick=async()=>{
-   if(!confirm('Удалить безвозвратно вместе с сообщениями?'))return;
-   /* Удаляем по шагам: так видно, на каком именно шаге правила базы отказали */
-   let step='';
-   try{
-    step='сообщения';await update(ref(db),{[`messages/${cid}`]:null});
-    step='поиск';if((await get(ref(db,'publicChats/'+cid))).exists())await update(ref(db),{[`publicChats/${cid}`]:null});
-    step='чат';await update(ref(db),{[`chats/${cid}`]:null});
-    await update(ref(db),{[`userChats/${me.uid}/${cid}`]:null}).catch(()=>{});
-    toast('Удалено');listView()
-   }catch(e){toast('Не удалось удалить, шаг: '+step)}}})}
-
-/* ================= УЧАСТНИКИ ================= */
-var RN={member:'участник',mod:'модератор',admin:'администратор'};
-async function groupInfo(cid,C){
- const mem=(await get(ref(db,`chats/${cid}/members`))).val()||{},adm=C.role==='admin',ch=C.meta?.type==='channel';
- const rows=await Promise.all(Object.entries(mem).slice(0,100).map(async([id,r])=>{const u=await getUser(id);
-  return `<div class="row" data-u="${id}">${av(u,36)}<div class="t"><b>${nameHtml(u)}</b><div class="rl">${RN[r]||''}</div></div>${adm&&id!==me.uid?`<button data-r="${id}" data-v="${r}">Роль</button>`:''}</div>`}));
- modal(`<h3>${esc(C.meta?.name||'Чат')}</h3>${adm?`${ch?'':`<button id="sl">${C.meta?.silent?'Выключить':'Включить'} режим тишины</button>`}<div style="display:flex;gap:8px"><input id="ad" placeholder="Пригласить @username"><button class="p" id="adb">Пригласить</button></div>`:''}${rows.join('')}`,el=>{
-  el.onclick=async e=>{
-   const rb=e.target.closest('[data-r]');
-   if(rb){const nx={member:'mod',mod:'admin',admin:'member'}[rb.dataset.v];
-    try{await update(ref(db,`chats/${cid}/members`),{[rb.dataset.r]:nx});groupInfo(cid,C)}catch(x){toast('Нет прав')}return}
-   const ur=e.target.closest('[data-u]');if(ur&&!e.target.closest('button'))card(ur.dataset.u)};
-  if(adm){
-   if($('#sl'))$('#sl').onclick=async()=>{try{await update(ref(db,`chats/${cid}/meta`),{silent:!C.meta.silent});closeM()}catch(x){toast('Нет прав')}};
-   $('#adb').onclick=async()=>{const ids=await idsByNames($('#ad').value);if(!ids.length)return;
-    const up={};inviteUps(up,cid,C.meta,ids);
-    try{await update(ref(db),up);toast('Приглашение отправлено')}catch(x){toast('Нельзя так часто приглашать')}}}})}
-Pangea.chats={rowsFrom,listView,doSearch,openPublic,createView,openJoin,joinHash,chatSettings,groupInfo};oninput=e=>{c.scale=+e.target.value;draw()};
    let d=null;
    cr.onpointerdown=e=>{d={px:e.clientX,py:e.clientY,x:c.x,y:c.y};cr.setPointerCapture(e.pointerId)};
    cr.onpointermove=e=>{if(!d)return;c.x=d.x+(e.clientX-d.px)/S*100;c.y=d.y+(e.clientY-d.py)/S*100;draw()};
